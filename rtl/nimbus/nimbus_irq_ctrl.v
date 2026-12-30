@@ -8,6 +8,7 @@
 module nimbus_irq_ctrl (
     input  wire       clk,
     input  wire       rst_n,
+    input  wire       soft_rst,
 
     // Port $0092 CPU I/O interface
     input  wire       reg92_wr,
@@ -63,6 +64,15 @@ module nimbus_irq_ctrl (
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            reg92_rdata   <= 8'h00;
+            disk_irq_prev <= 1'b0;
+            pend_disk     <= 1'b0;
+            pend_ipc_8c   <= 1'b0;
+            pend_ipc_8f   <= 1'b0;
+            mf_rd         <= 3'd0;
+            mf_wr         <= 3'd0;
+            mf_cnt        <= 4'd0;
+        end else if (soft_rst) begin
             reg92_rdata   <= 8'h00;
             disk_irq_prev <= 1'b0;
             pend_disk     <= 1'b0;

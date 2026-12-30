@@ -8,6 +8,7 @@ module tb_nimbus_m3_unit;
     reg clk   = 1'b0;
     reg mclk  = 1'b0;
     reg rst_n = 1'b0;
+    reg soft_rst = 1'b0;
     always #20 clk  = ~clk;
     always #40 mclk = ~mclk;
 
@@ -68,7 +69,7 @@ module tb_nimbus_m3_unit;
     wire       fdc_irq, fdc_drq, fdc_mot, fdc_pres, fdc_hreq, fdc_hwr, fdc_hdrv, fdc_hside;
 
     nimbus_fdc_if u_fdc (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst),
         .io_rd(fdc_rd), .io_wr(fdc_wr), .io_is_400(fdc_400), .io_reg(fdc_reg), .io_wdata(fdc_wd), .io_rdata(fdc_rdv),
         .reg400(reg400), .fdc_irq(fdc_irq), .fdc_drq(fdc_drq), .fdc_motor_on(fdc_mot), .fdc_cur_present(fdc_pres),
         .host_drv_present(2'b01), .host_drv_wp(2'b00),
@@ -88,7 +89,7 @@ module tb_nimbus_m3_unit;
     wire [79:0] sasi_cdb;
 
     nimbus_sasi_if u_sasi (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst),
         .io_rd(sasi_rd), .io_wr(sasi_wr), .io_is_data(sasi_dat), .io_wdata(sasi_wd), .io_rdata(sasi_rdv),
         .fdc_motor_on(fdc_mot), .fdc_cur_present(fdc_pres), .sasi_dma_en(1'b1),
         .sasi_irq(sasi_irq), .sasi_drq(sasi_drq),
@@ -165,8 +166,19 @@ module tb_nimbus_m3_unit;
         @(posedge clk); #1;
         if (!fdc_irq) begin $display("FAIL: FDC completion IRQ not asserted"); $finish(1); end
 
-        // --- 5. SASI/SCSI INQUIRY CDB -> DATA_IN -> STATUS -> MESSAGE ---
-        sasi_wr <= 1'b1; sasi_dat <= 1'b0; sasi_wd <= 8'h06; @(posedge clk); // SEL | IRQ_EN
+        // --- 5. SASI/SCSI BUS_FREE loopback, Target ID filter, INQUIRY, and PH_MESSAGE IRQ ---
+        sasi_dat <= 1'b0; #1;
+        if (sasi_rdv[7:3] !== 5'b00001) begin $display("FAIL: SASI BUS_FREE !MSG expected 1, got %b", sasi_rdv[7:3]); $finish(1); end
+        // Verify $0418 data loopback in BUS_FREE and ignore target ID 1 (0x02).
+        sasi_wr <= 1'b1; sasi_dat <= 1'b1; sasi_wd <= 8'h02; @(posedge clk);
+        sasi_wr <= 1'b0; #1;
+        if (sasi_rdv !== 8'h02) begin $display("FAIL: SASI $0418 loopback expected 0x02, got 0x%02x", sasi_rdv); $finish(1); end
+        sasi_wr <= 1'b1; sasi_dat <= 1'b0; sasi_wd <= 8'h06; @(posedge clk);
+        sasi_wr <= 1'b0; @(posedge clk); #1;
+        if (sasi_rdv[7:3] !== 5'b00001) begin $display("FAIL: SASI target ID 1 must stay in BUS_FREE"); $finish(1); end
+        // Select target ID 0 (0x01).
+        sasi_wr <= 1'b1; sasi_dat <= 1'b1; sasi_wd <= 8'h01; @(posedge clk);
+        sasi_dat <= 1'b0; sasi_wd <= 8'h06; @(posedge clk); // SEL | IRQ_EN
         sasi_dat <= 1'b1;
         sasi_wd <= 8'h12; @(posedge clk); // INQUIRY
         sasi_wd <= 8'h00; @(posedge clk);
@@ -185,6 +197,12 @@ module tb_nimbus_m3_unit;
         if (sasi_rdv !== 8'h52) begin $display("FAIL: SASI data mismatch"); $finish(1); end
         sasi_rd <= 1'b1; @(posedge clk); sasi_rd <= 1'b0; @(posedge clk); #1;
         if (!sasi_irq) begin $display("FAIL: SASI status IRQ not asserted"); $finish(1); end
+        // Read STATUS byte to advance to PH_MESSAGE. IRQ must stay active.
+        sasi_rd <= 1'b1; @(posedge clk); sasi_rd <= 1'b0; @(posedge clk); #1;
+        if (!sasi_irq) begin $display("FAIL: SASI PH_MESSAGE IRQ not asserted"); $finish(1); end
+        // Read MESSAGE byte to return to BUS_FREE.
+        sasi_rd <= 1'b1; @(posedge clk); sasi_rd <= 1'b0; @(posedge clk); #1;
+        if (sasi_irq) begin $display("FAIL: SASI IRQ did not clear in BUS_FREE"); $finish(1); end
 
         $display("PASS: PanoNimbus M3 unit test (AY-3-8910 I2S + Mouse/JS + 6522 VIA + WD2793 FDC + SASI)");
         $finish(0);

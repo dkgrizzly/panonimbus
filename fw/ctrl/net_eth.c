@@ -554,8 +554,10 @@ static void handle_udp(const uint8_t src_mac[6], const uint8_t src_ip[4],
     } else if (dport == PORT_KVM_UDP) {
         if (str_starts(pay, plen, "OSD")) {
             g_pn.osd_visible ^= 1u;
+            /* Draw the first frame before enabling OSD output. */
+            if (g_pn.osd_visible)
+                kvm_osd_redraw();
             nmb_apply_ctrl();
-            kvm_osd_redraw();
         } else if (str_starts(pay, plen, "RST")) {
             nmb_reset_pulse();
         }

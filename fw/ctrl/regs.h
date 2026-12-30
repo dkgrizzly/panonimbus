@@ -254,6 +254,9 @@ void     spi_load_factory_mac(uint8_t mac_out[6]);
 int      spi_load_bios_slot(uint8_t slot);
 void     spi_load_nvram_and_cfg(void);
 void     spi_save_nvram_and_cfg(void);
+void     spi_reset_nvram_defaults(void);
+void     spi_apply_nvram_to_hw(void);
+void     spi_sync_nvram_from_hw(void);
 
 void     blk_init(void);
 void     blk_ramdisk_format_all(void);

@@ -5,8 +5,9 @@
 `timescale 1ns / 1ps
 
 module tb_nimbus_m1_unit;
-    reg clk = 1'b0;
-    reg rst_n = 1'b0;
+    reg        clk = 1'b0;
+    reg        rst_n = 1'b0;
+    reg        soft_rst = 1'b0;
     always #20 clk = ~clk; // 25 MHz
 
     // ---- 1. Test nimbus_ipc + nimbus_irq_ctrl + nimbus_sio ----
@@ -21,7 +22,7 @@ module tb_nimbus_m1_unit;
     wire       nvram_dirty;
 
     nimbus_ipc u_ipc (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst),
         .io_rd(ipc_rd), .io_wr(ipc_wr), .io_is_cmd(ipc_is_cmd),
         .io_wdata(ipc_wdata), .io_rdata(ipc_rdata),
         .irq_8c_pulse(ipc_irq_8c), .irq_8f_pulse(ipc_irq_8f),
@@ -45,7 +46,7 @@ module tb_nimbus_m1_unit;
     wire [7:0] chb_tx;
 
     nimbus_sio u_sio (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst),
         .io_rd(sio_rd), .io_wr(sio_wr), .io_addr(sio_addr),
         .io_wdata(sio_wdata), .io_rdata(sio_rdata),
         .irq_req(sio_irq_req), .irq_vec(sio_irq_vec), .irq_ack(sio_irq_ack),
@@ -64,7 +65,7 @@ module tb_nimbus_m1_unit;
     reg        int0_ack = 1'b0;
 
     nimbus_irq_ctrl u_irq (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n), .soft_rst(soft_rst),
         .reg92_wr(reg92_wr), .reg92_wdata(reg92_wdata), .reg92_rdata(reg92_rdata),
         .disk_irq_level(disk_irq), .mouse_irq_pulse(mouse_pulse), .mouse_irq_vec(mouse_vec),
         .ipc_irq_8c_pulse(ipc_irq_8c), .ipc_irq_8f_pulse(ipc_irq_8f),
@@ -320,7 +321,42 @@ module tb_nimbus_m1_unit;
             $finish(1);
         end
 
-        $display("PASS: PanoNimbus M1 unit test (IPC/NVRAM + Z80-SIO + $0092 IRQ + PCB186 HW DMA1 + $0080 MMU/L1 Cache)");
+        // --- Test 5: PCB Poll Register ($FF24/$FF26) and soft_rst behavior ---
+        pcb_rd <= 1'b1; pcb_addr <= 8'h26; #1;
+        if (pcb_rdata !== 16'h800B) begin
+            $display("FAIL: PCB $FF26 expected 0x800B, got 0x%04x", pcb_rdata);
+            $finish(1);
+        end
+        pcb_addr <= 8'h24; #1;
+        if (pcb_rdata !== 16'h800B) begin
+            $display("FAIL: PCB $FF24 expected 0x800B, got 0x%04x", pcb_rdata);
+            $finish(1);
+        end
+        @(posedge clk);
+        pcb_rd <= 1'b0;
+        pcb_wr <= 1'b1; pcb_addr <= 8'h22; pcb_wdata <= 16'h8000; @(posedge clk); pcb_wr <= 1'b0;
+        @(posedge clk); #1;
+        if (pcb_cpu_intr) begin
+            $display("FAIL: PCB EOI did not clear DMA1 IRQ");
+            $finish(1);
+        end
+
+        // Write a test word to NVRAM and assert soft_rst.
+        host_nv_wr <= 1'b1; host_nv_addr <= 4'd4; host_nv_wdata <= 16'h1234; @(posedge clk);
+        host_nv_wr <= 1'b0;
+        reg92_wr <= 1'b1; reg92_wdata <= 8'h19; @(posedge clk); reg92_wr <= 1'b0;
+        soft_rst <= 1'b1; @(posedge clk); soft_rst <= 1'b0; @(posedge clk); #1;
+        if (reg92_rdata !== 8'h00) begin
+            $display("FAIL: soft_rst did not clear reg92");
+            $finish(1);
+        end
+        host_nv_addr <= 4'd4; #1;
+        if (host_nv_rdata !== 16'h1234) begin
+            $display("FAIL: soft_rst corrupted NVRAM word 4: 0x%04x", host_nv_rdata);
+            $finish(1);
+        end
+
+        $display("PASS: PanoNimbus M1 unit test (IPC/NVRAM + Z80-SIO + $0092 IRQ + PCB186 HW DMA1/$FF24 + $0080 MMU/L1 Cache + soft_rst)");
         $finish(0);
     end
 endmodule

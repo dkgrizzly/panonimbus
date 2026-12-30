@@ -8,6 +8,7 @@
 module nimbus_fdc_if (
     input  wire       clk,
     input  wire       rst_n,
+    input  wire       soft_rst,
 
     // Nimbus CPU / DMA1 I/O interface ($0400 latch, $0408-$040F WD2793)
     input  wire       io_rd,
@@ -107,6 +108,26 @@ module nimbus_fdc_if (
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            reg400          <= 8'h00;
+            st              <= F_IDLE;
+            track_reg       <= 8'd0;
+            sector_reg      <= 8'd1;
+            data_reg        <= 8'd0;
+            status_reg      <= 8'h04; // TRACK0
+            step_dir        <= 1'b1;
+            multi_sec       <= 1'b0;
+            irq_r           <= 1'b0;
+            drq_r           <= 1'b0;
+            byte_idx        <= 10'd0;
+            phys_track[0]   <= 8'd0;
+            phys_track[1]   <= 8'd0;
+            host_req        <= 1'b0;
+            host_req_wr     <= 1'b0;
+            host_req_drv    <= 1'b0;
+            host_req_side   <= 1'b0;
+            host_req_track  <= 8'd0;
+            host_req_sector <= 8'd1;
+        end else if (soft_rst) begin
             reg400          <= 8'h00;
             st              <= F_IDLE;
             track_reg       <= 8'd0;

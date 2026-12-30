@@ -8,6 +8,7 @@
 module nimbus_sio (
     input  wire       clk,
     input  wire       rst_n,
+    input  wire       soft_rst,
 
     // Nimbus CPU I/O interface ($00F0-$00F7)
     input  wire       io_rd,
@@ -110,6 +111,17 @@ module nimbus_sio (
     integer i;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            for (i = 0; i < 8; i = i + 1) begin
+                wr_a[i] <= 8'h00;
+                wr_b[i] <= 8'h00;
+            end
+            ptr_a    <= 3'd0; ptr_b    <= 3'd0;
+            rx_irq_a <= 1'b0; tx_irq_a <= 1'b0; in_svc_a <= 1'b0;
+            rx_irq_b <= 1'b0; tx_irq_b <= 1'b0; in_svc_b <= 1'b0;
+            rxa_rd   <= 6'd0; rxa_wr   <= 6'd0; rxa_cnt  <= 7'd0;
+            rxb_rd   <= 6'd0; rxb_wr   <= 6'd0; rxb_cnt  <= 7'd0;
+            txb_rd   <= 6'd0; txb_wr   <= 6'd0; txb_cnt  <= 7'd0;
+        end else if (soft_rst) begin
             for (i = 0; i < 8; i = i + 1) begin
                 wr_a[i] <= 8'h00;
                 wr_b[i] <= 8'h00;

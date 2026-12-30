@@ -69,6 +69,10 @@ struct Asm16 {
     }
     // Send 10-byte CDB (or 6-byte if len==6)
     void sasi_cmd(const std::vector<uint8_t>& cdb) {
+        // Select target ID 0 before asserting SEL.
+        mov_dx_imm(0x0418);
+        bytes({0xB0, 0x01});
+        out_dx_al();
         mov_dx_imm(0x0410);
         bytes({0xB0, 0x02}); // SEL
         out_dx_al();

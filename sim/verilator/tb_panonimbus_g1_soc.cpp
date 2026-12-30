@@ -92,6 +92,10 @@ struct Asm16 {
         b(0x74); b(uint8_t(lp - (pos + 1)));
     }
     void sasi_cmd(const std::vector<uint8_t>& cdb) {
+        // Select target ID 0 before asserting SEL.
+        mov_dx_imm(0x0418);
+        bytes({0xB0, 0x01});
+        out_dx_al();
         mov_dx_imm(0x0410);
         bytes({0xB0, 0x02});
         out_dx_al();

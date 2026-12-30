@@ -216,9 +216,62 @@ int spi_load_bios_slot(uint8_t slot)
     return 0;
 }
 
-/* PNCF Persistent ER59256 NVRAM + Config Sector (48 bytes):
- *   [0..3]=PNCF_MAGIC, [4]=ver(1), [5]=bios_slot, [6]=flags(bit0=pace_8mhz, bit1=ram_1536k),
- *   [7]=0, [8..39]=16 x uint16_t NVRAM words, [40..43]=FNV-1a checksum */
+/* Default ER59256 NVRAM words: IF=2, IW=1, checksum 0x86. */
+static const uint16_t k_default_nvram[16] = {
+    0x7F01u, 0xEB01u, 0x04E8u, 0x2001u, 0x0000u, 0x0000u, 0x0000u, 0x0000u,
+    0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x8600u, 0x0000u, 0x0000u,
+};
+
+/* Previous factory default NVRAM words: IF=0, IW=0, checksum 0x8B. */
+static const uint16_t k_legacy_nvram[16] = {
+    0x7F01u, 0xEB01u, 0x00E8u, 0x2000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u,
+    0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x8B00u, 0x0000u, 0x0000u,
+};
+
+/* Shadow copy keeps NVRAM values valid while CPU reset is active. */
+static uint16_t g_nvram_shadow[16] = {
+    0x7F01u, 0xEB01u, 0x04E8u, 0x2001u, 0x0000u, 0x0000u, 0x0000u, 0x0000u,
+    0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x8600u, 0x0000u, 0x0000u,
+};
+
+static int nvram_is_legacy_default(void)
+{
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        if (g_nvram_shadow[i] != k_legacy_nvram[i])
+            return 0;
+    }
+    return 1;
+}
+
+void spi_apply_nvram_to_hw(void)
+{
+    for (uint32_t i = 0u; i < 16u; ++i)
+        NMB_NVRAM(i) = g_nvram_shadow[i];
+    NMB_NV_CLR_DIRTY = 1u;
+}
+
+void spi_sync_nvram_from_hw(void)
+{
+    /* Read hardware NVRAM only when the CPU is not in reset. */
+    if ((NMB_CTRL & NMB_CTRL_HOLD_RST) != 0u)
+        return;
+    for (uint32_t i = 0u; i < 16u; ++i)
+        g_nvram_shadow[i] = (uint16_t)(NMB_NVRAM(i) & 0xFFFFu);
+}
+
+void spi_reset_nvram_defaults(void)
+{
+    for (uint32_t i = 0u; i < 16u; ++i)
+        g_nvram_shadow[i] = k_default_nvram[i];
+    if ((NMB_CTRL & NMB_CTRL_HOLD_RST) == 0u)
+        spi_apply_nvram_to_hw();
+    uart_puts("[SPI] Reset ER59256 NVRAM to defaults\n");
+}
+
+/* PNCF persistent ER59256 NVRAM and config sector (44 bytes).
+ * Bytes 0..3: PNCF_MAGIC. Byte 4: version (1). Byte 5: bios_slot.
+ * Byte 6: flags (bit 0 = pace_8mhz, bit 1 = ram_1536k). Byte 7: 0.
+ * Bytes 8..39: 16 uint16_t NVRAM words. Bytes 40..43: FNV-1a checksum. */
 void spi_load_nvram_and_cfg(void)
 {
     uint8_t buf[44];
@@ -227,13 +280,20 @@ void spi_load_nvram_and_cfg(void)
         g_pn.bios_slot = buf[5];
         g_pn.pace_8mhz = (buf[6] & 1u) ? 1u : 0u;
         g_pn.ram_1536k = (buf[6] & 2u) ? 1u : 0u;
-        for (uint32_t i = 0; i < 16u; ++i) {
-            uint16_t w = (uint16_t)buf[8u + i * 2u] | ((uint16_t)buf[9u + i * 2u] << 8);
-            NMB_NVRAM(i) = w;
+        for (uint32_t i = 0u; i < 16u; ++i)
+            g_nvram_shadow[i] = (uint16_t)buf[8u + i * 2u] | ((uint16_t)buf[9u + i * 2u] << 8);
+        if (nvram_is_legacy_default()) {
+            /* Update untouched legacy NVRAM so DOS enables drives A, B, and C. */
+            spi_reset_nvram_defaults();
+            spi_save_nvram_and_cfg();
+            uart_puts("[SPI] Migrated legacy NVRAM (IF=2, IW=1)\n");
+        } else {
+            uart_puts("[SPI] Loaded PNCF NVRAM & config\n");
         }
-        NMB_NV_CLR_DIRTY = 1u;
-        uart_puts("[SPI] Loaded PNCF NVRAM & config\n");
+        if ((NMB_CTRL & NMB_CTRL_HOLD_RST) == 0u)
+            spi_apply_nvram_to_hw();
     } else {
+        spi_reset_nvram_defaults();
         uart_puts("[SPI] Using default ER59256 NVRAM\n");
     }
 }
@@ -241,13 +301,14 @@ void spi_load_nvram_and_cfg(void)
 void spi_save_nvram_and_cfg(void)
 {
     uint8_t buf[44];
+    spi_sync_nvram_from_hw();
     wr_le32(buf, PNCF_MAGIC);
     buf[4] = 1u;
     buf[5] = g_pn.bios_slot;
     buf[6] = (uint8_t)((g_pn.pace_8mhz ? 1u : 0u) | (g_pn.ram_1536k ? 2u : 0u));
     buf[7] = 0u;
-    for (uint32_t i = 0; i < 16u; ++i) {
-        uint16_t w = (uint16_t)(NMB_NVRAM(i) & 0xFFFFu);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        uint16_t w = g_nvram_shadow[i];
         buf[8u + i * 2u] = (uint8_t)(w & 0xFFu);
         buf[9u + i * 2u] = (uint8_t)(w >> 8);
     }

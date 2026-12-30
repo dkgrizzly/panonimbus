@@ -399,6 +399,7 @@ module nimbus_machine #(
     nimbus_fdc_if u_fdc (
         .clk              (clk_cpu),
         .rst_n            (rst_n && !cpu_hold_rst),
+        .soft_rst         (dbg_mcu80[7]),
         .io_rd            (periph_io_rd && (sel_r400 || sel_fdc)),
         .io_wr            (periph_io_wr && (sel_r400 || sel_fdc)),
         .io_is_400        (sel_r400),
@@ -429,6 +430,7 @@ module nimbus_machine #(
     nimbus_sasi_if u_sasi (
         .clk              (clk_cpu),
         .rst_n            (rst_n && !cpu_hold_rst),
+        .soft_rst         (dbg_mcu80[7]),
         .io_rd            (periph_io_rd && sel_sasi),
         .io_wr            (periph_io_wr && sel_sasi),
         .io_is_data       (periph_io_addr[3]),

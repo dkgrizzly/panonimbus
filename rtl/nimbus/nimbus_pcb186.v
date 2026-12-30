@@ -106,8 +106,9 @@ module nimbus_pcb186 (
     wire en_int0 = req_int0 && !icu_int0con[3] && !icu_imask[4] && !icu_inserv[4];
     wire en_int3 = req_int3 && !icu_int3con[3] && !icu_imask[7] && !icu_inserv[7];
 
+    wire poll_ack = io_rd && ({io_addr[7:1], 1'b0} == 8'h24) && !cpu_inta && cpu_intr;
     assign cpu_intr = en_int0 || en_dma1 || en_dma0 || en_tmr || en_int3;
-    assign int0_ack = cpu_inta && en_int0;
+    assign int0_ack = (cpu_inta || (io_rd && ({io_addr[7:1], 1'b0} == 8'h24))) && en_int0;
 
     always @(*) begin
         if (en_int0)      intr_vec = int0_vec;
@@ -151,8 +152,8 @@ module nimbus_pcb186 (
     // -------------------------------------------------------------------------
     always @(*) begin
         case ({io_addr[7:1], 1'b0})
-            8'h24: io_rd_data = 16'h0000;
-            8'h26: io_rd_data = 16'h0000;
+            8'h24: io_rd_data = {((|icu_inserv) || cpu_intr), 7'd0, intr_vec};
+            8'h26: io_rd_data = {cpu_intr, 7'd0, intr_vec};
             8'h28: io_rd_data = icu_imask;
             8'h2A: io_rd_data = icu_primsk;
             8'h2C: io_rd_data = icu_inserv;
@@ -278,8 +279,8 @@ module nimbus_pcb186 (
                 end
             end
 
-            // CPU INTA
-            if (cpu_inta) begin
+            // Acknowledge CPU INTA or Poll Register ($FF24) read.
+            if (cpu_inta || poll_ack) begin
                 if (en_int0) begin
                     icu_inserv[4] <= 1'b1;
                 end else if (en_dma1) begin

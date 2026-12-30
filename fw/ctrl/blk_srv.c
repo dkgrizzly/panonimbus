@@ -7,13 +7,23 @@
 
 #include "regs.h"
 
+/* Store Xebec 0x0E/0x0F diagnostic buffer in unused tail of Drive A slot. */
+#define SASI_DIAG_BUF_DDR (DDR2_FLOPPY_A + 0x000FE000u)
+
 static uint32_t sasi_cur_base;
 static uint32_t sasi_cur_lba;
 static uint32_t sasi_lun_secs;
 static uint32_t sasi_rem_blks;
 static uint8_t  sasi_is_write;
+static uint8_t  sasi_data_mode;
 static uint8_t  sasi_sense_key;
 static uint32_t sasi_custom_lun0_secs;
+
+static uint8_t ddr2_read_byte(uint32_t addr)
+{
+    uint32_t w = REG32(addr & ~3u);
+    return (uint8_t)((w >> ((addr & 3u) << 3)) & 0xFFu);
+}
 
 static void zero_ddr2_bytes(uint32_t addr, uint32_t bytes)
 {
@@ -137,8 +147,10 @@ void blk_init(void)
     sasi_lun_secs         = RAMDISK_LUN32_SEC;
     sasi_rem_blks         = 0u;
     sasi_is_write         = 0u;
+    sasi_data_mode        = 0u;
     sasi_sense_key        = 0u;
     sasi_custom_lun0_secs = 0u;
+    zero_ddr2_bytes(SASI_DIAG_BUF_DDR, 512u);
     blk_ramdisk_format_all();
 }
 
@@ -294,8 +306,25 @@ static int sasi_resolve_lun(uint8_t lun, uint32_t *base_out, uint32_t *secs_out)
     return 0;
 }
 
+/* Return DATA_OUT parameter length for RM BIOS 0xA109 init commands. */
+static uint16_t sasi_bios_init_param_len(uint32_t lun_base, uint8_t op, uint16_t fallback)
+{
+    uint8_t b0    = ddr2_read_byte(lun_base + 0x00u);
+    uint8_t ctype = ddr2_read_byte(lun_base + 0x1Eu);
+    uint8_t plen  = ddr2_read_byte(lun_base + 0x20u);
+    uint8_t cop   = ddr2_read_byte(lun_base + 0x21u);
+    if (((b0 & 0xFDu) == 0xE9u) && plen >= 1u && plen <= 0x15u) {
+        if (ctype == 0x02u && cop == op && plen >= 2u)
+            return (uint16_t)(plen - 1u);
+        if (ctype != 0x02u && op == 0x0Cu)
+            return (uint16_t)plen;
+    }
+    return fallback;
+}
+
 static void serve_sasi_cdb(void)
 {
+    sasi_data_mode = 0u;
     uint32_t w0 = NMB_SASI_CDB0;
     uint32_t w1 = NMB_SASI_CDB1;
     uint32_t w2 = NMB_SASI_CDB2;
@@ -309,14 +338,26 @@ static void serve_sasi_cdb(void)
     uint8_t op  = cdb[0];
     uint8_t lun = (uint8_t)((cdb[1] >> 5) & 0x07u);
 
-    /* REQUEST SENSE works even after an invalid-LUN error */
+    /* REQUEST SENSE runs even after an invalid-LUN error. */
     if (op == 0x03u) {
-        REG8(NMB_SASI_BUF_BASE + 0u) = sasi_sense_key;
-        REG8(NMB_SASI_BUF_BASE + 1u) = (uint8_t)(lun << 5);
-        REG8(NMB_SASI_BUF_BASE + 2u) = 0u;
-        REG8(NMB_SASI_BUF_BASE + 3u) = 0u;
-        sasi_sense_key = 0u;
-        sasi_send_resp(2u, 4u, 0x00u, 0u);
+        if (cdb[4] > 4u) {
+            uint16_t len = (cdb[4] > 18u) ? 18u : (uint16_t)cdb[4];
+            for (uint16_t i = 0u; i < len; ++i)
+                REG8(NMB_SASI_BUF_BASE + i) = 0u;
+            REG8(NMB_SASI_BUF_BASE + 0u) = 0x70u;
+            REG8(NMB_SASI_BUF_BASE + 2u) = (uint8_t)(sasi_sense_key & 0x0Fu);
+            if (len > 7u)
+                REG8(NMB_SASI_BUF_BASE + 7u) = 10u;
+            sasi_sense_key = 0u;
+            sasi_send_resp(2u, len, 0x00u, 0u);
+        } else {
+            REG8(NMB_SASI_BUF_BASE + 0u) = sasi_sense_key;
+            REG8(NMB_SASI_BUF_BASE + 1u) = (uint8_t)(lun << 5);
+            REG8(NMB_SASI_BUF_BASE + 2u) = 0u;
+            REG8(NMB_SASI_BUF_BASE + 3u) = 0u;
+            sasi_sense_key = 0u;
+            sasi_send_resp(2u, 4u, 0x00u, 0u);
+        }
         return;
     }
 
@@ -329,15 +370,57 @@ static void serve_sasi_cdb(void)
         return;
     }
 
-    if (op == 0x00u || op == 0x01u || op == 0x0Bu) {
-        /* TEST UNIT READY / REZERO UNIT / SEEK(6) */
+    if (op == 0x00u || op == 0x01u || op == 0x0Bu ||
+        op == 0x05u || op == 0x06u || op == 0x07u ||
+        op == 0x2Fu || op == 0xE0u || op == 0xE3u || op == 0xE4u) {
+        /* Accept no-data commands and return GOOD status. */
         sasi_sense_key = 0u;
         sasi_send_resp(4u, 0u, 0x00u, 0u);
     } else if (op == 0x04u) {
-        /* FORMAT UNIT: re-initialize this LUN's FAT16 metadata */
-        blk_ramdisk_init_fat16(lun);
+        /* FORMAT UNIT: format RAMDisk only when no custom image is mounted. */
+        if (sasi_custom_lun0_secs == 0u)
+            blk_ramdisk_init_fat16(lun);
         sasi_sense_key = 0u;
-        sasi_send_resp(4u, 0u, 0x00u, 0u);
+        if ((cdb[1] & 0x10u) != 0u) {
+            sasi_is_write  = 1u;
+            sasi_data_mode = 1u;
+            sasi_rem_blks  = 0u;
+            sasi_send_resp(3u, 4u, 0x00u, 0u);
+        } else {
+            sasi_send_resp(4u, 0u, 0x00u, 0u);
+        }
+    } else if (op == 0x0Cu) {
+        /* Xebec Initialize Drive Characteristics: accept and discard parameters. */
+        uint16_t dlen = sasi_bios_init_param_len(lun_base, op, 8u);
+        sasi_is_write  = 1u;
+        sasi_data_mode = 1u;
+        sasi_rem_blks  = 0u;
+        sasi_sense_key = 0u;
+        sasi_send_resp(3u, dlen, 0x00u, 0u);
+    } else if (op == 0x0Eu) {
+        /* Xebec S1410 READ SECTOR BUFFER diagnostic loopback. */
+        sasi_load_sector_to_buf(SASI_DIAG_BUF_DDR, 0u);
+        sasi_sense_key = 0u;
+        sasi_send_resp(2u, 512u, 0x00u, 0u);
+    } else if (op == 0x0Fu) {
+        /* Xebec S1410 WRITE SECTOR BUFFER diagnostic loopback. */
+        sasi_is_write  = 1u;
+        sasi_data_mode = 2u;
+        sasi_rem_blks  = 0u;
+        sasi_sense_key = 0u;
+        sasi_send_resp(3u, 512u, 0x00u, 0u);
+    } else if (op == 0x15u) {
+        /* MODE SELECT(6): accept and discard parameter list if length is non-zero. */
+        uint16_t dlen = (cdb[4] > 0u) ? (uint16_t)cdb[4] : sasi_bios_init_param_len(lun_base, op, 0u);
+        sasi_sense_key = 0u;
+        if (dlen > 0u) {
+            sasi_is_write  = 1u;
+            sasi_data_mode = 1u;
+            sasi_rem_blks  = 0u;
+            sasi_send_resp(3u, dlen, 0x00u, 0u);
+        } else {
+            sasi_send_resp(4u, 0u, 0x00u, 0u);
+        }
     } else if (op == 0x08u || op == 0x28u) {
         /* READ(6) / READ(10) */
         uint32_t lba = (op == 0x08u)
@@ -380,31 +463,44 @@ static void serve_sasi_cdb(void)
         sasi_is_write = 1u;
         sasi_send_resp(3u, 512u, 0x00u, 1u);
     } else if (op == 0x12u) {
-        /* INQUIRY (36 bytes) */
+        /* INQUIRY (up to 36 bytes). */
         static const uint8_t inq[36] = {
             0x00, 0x00, 0x01, 0x01, 31, 0, 0, 0,
             'P','a','n','o','N','i','m','b',
             'S','A','S','I',' ','R','A','M','D','i','s','k',' ','6','4','M',
             '0','2','0','0'
         };
-        for (uint32_t i = 0u; i < 36u; ++i)
-            REG8(NMB_SASI_BUF_BASE + i) = inq[i];
-        sasi_send_resp(2u, 36u, 0x00u, 0u);
+        uint16_t len = (cdb[4] < 36u) ? (uint16_t)cdb[4] : 36u;
+        if (len == 0u) {
+            sasi_send_resp(4u, 0u, 0x00u, 0u);
+        } else {
+            for (uint16_t i = 0u; i < len; ++i)
+                REG8(NMB_SASI_BUF_BASE + i) = inq[i];
+            sasi_send_resp(2u, len, 0x00u, 0u);
+        }
     } else if (op == 0x1Au) {
-        /* MODE SENSE(6) with 8-byte block descriptor */
-        REG8(NMB_SASI_BUF_BASE + 0u)  = 11u;
-        REG8(NMB_SASI_BUF_BASE + 1u)  = 0u;
-        REG8(NMB_SASI_BUF_BASE + 2u)  = 0u;
-        REG8(NMB_SASI_BUF_BASE + 3u)  = 8u;
-        REG8(NMB_SASI_BUF_BASE + 4u)  = 0u;
-        REG8(NMB_SASI_BUF_BASE + 5u)  = (uint8_t)(lun_secs >> 16);
-        REG8(NMB_SASI_BUF_BASE + 6u)  = (uint8_t)(lun_secs >> 8);
-        REG8(NMB_SASI_BUF_BASE + 7u)  = (uint8_t)(lun_secs);
-        REG8(NMB_SASI_BUF_BASE + 8u)  = 0u;
-        REG8(NMB_SASI_BUF_BASE + 9u)  = 0x00u;
-        REG8(NMB_SASI_BUF_BASE + 10u) = 0x02u;
-        REG8(NMB_SASI_BUF_BASE + 11u) = 0x00u;
-        sasi_send_resp(2u, 12u, 0x00u, 0u);
+        /* MODE SENSE(6) with 8-byte block descriptor. */
+        uint8_t ms[12];
+        ms[0]  = 11u;
+        ms[1]  = 0u;
+        ms[2]  = 0u;
+        ms[3]  = 8u;
+        ms[4]  = 0u;
+        ms[5]  = (uint8_t)(lun_secs >> 16);
+        ms[6]  = (uint8_t)(lun_secs >> 8);
+        ms[7]  = (uint8_t)(lun_secs);
+        ms[8]  = 0u;
+        ms[9]  = 0x00u;
+        ms[10] = 0x02u;
+        ms[11] = 0x00u;
+        uint16_t len = (cdb[4] < 12u) ? (uint16_t)cdb[4] : 12u;
+        if (len == 0u) {
+            sasi_send_resp(4u, 0u, 0x00u, 0u);
+        } else {
+            for (uint16_t i = 0u; i < len; ++i)
+                REG8(NMB_SASI_BUF_BASE + i) = ms[i];
+            sasi_send_resp(2u, len, 0x00u, 0u);
+        }
     } else if (op == 0x25u) {
         /* READ CAPACITY(10) */
         uint32_t last = lun_secs - 1u;
@@ -417,14 +513,48 @@ static void serve_sasi_cdb(void)
         REG8(NMB_SASI_BUF_BASE + 6u) = 0x02u;
         REG8(NMB_SASI_BUF_BASE + 7u) = 0x00u;
         sasi_send_resp(2u, 8u, 0x00u, 0u);
+    } else if (op == 0x37u) {
+        /* READ DEFECT DATA(10): return empty 4-byte defect header. */
+        uint16_t alloc_len = (uint16_t)(((uint16_t)cdb[7] << 8) | cdb[8]);
+        REG8(NMB_SASI_BUF_BASE + 0u) = 0x00u;
+        REG8(NMB_SASI_BUF_BASE + 1u) = (uint8_t)(cdb[2] & 0x1Fu);
+        REG8(NMB_SASI_BUF_BASE + 2u) = 0x00u;
+        REG8(NMB_SASI_BUF_BASE + 3u) = 0x00u;
+        sasi_sense_key = 0u;
+        if (alloc_len == 0u)
+            sasi_send_resp(4u, 0u, 0x00u, 0u);
+        else
+            sasi_send_resp(2u, (alloc_len < 4u) ? alloc_len : 4u, 0x00u, 0u);
     } else {
-        /* Unsupported / harmless control command -> GOOD */
-        sasi_send_resp(4u, 0u, 0x00u, 0u);
+        /* Handle RM BIOS 0xA109 drive-parameter DATA_OUT opcodes. */
+        uint16_t dlen = sasi_bios_init_param_len(lun_base, op, (op == 0x10u) ? 8u : 0u);
+        if (dlen > 0u) {
+            sasi_is_write  = 1u;
+            sasi_data_mode = 1u;
+            sasi_rem_blks  = 0u;
+            sasi_sense_key = 0u;
+            sasi_send_resp(3u, dlen, 0x00u, 0u);
+        } else {
+            sasi_send_resp(4u, 0u, 0x00u, 0u);
+        }
     }
 }
 
 static void serve_sasi_data(void)
 {
+    if (sasi_data_mode == 1u) {
+        /* Discard DATA_OUT parameter bytes and return GOOD status. */
+        sasi_data_mode = 0u;
+        sasi_send_resp(4u, 0u, 0x00u, 0u);
+        return;
+    }
+    if (sasi_data_mode == 2u) {
+        /* Store Xebec 0x0F diagnostic sector buffer. */
+        sasi_store_buf_to_sector(SASI_DIAG_BUF_DDR, 0u);
+        sasi_data_mode = 0u;
+        sasi_send_resp(4u, 0u, 0x00u, 0u);
+        return;
+    }
     if (sasi_is_write) {
         sasi_store_buf_to_sector(sasi_cur_base, sasi_cur_lba);
         sasi_cur_lba++;

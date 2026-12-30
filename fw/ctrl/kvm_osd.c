@@ -446,10 +446,12 @@ static void kvm_osd_exec_cmd(uint8_t c)
 {
     if (c == 'm') {
         g_pn.osd_visible ^= 1u;
-        if (g_pn.osd_visible)
+        if (g_pn.osd_visible) {
             kvm_release_all();
+            /* Draw the first frame before enabling OSD output. */
+            kvm_osd_redraw();
+        }
         nmb_apply_ctrl();
-        kvm_osd_redraw();
         uart_puts(g_pn.osd_visible ? "[OSD] ON\n" : "[OSD] OFF\n");
     } else if (c == '1' || c == '2' || c == '3') {
         uint8_t slot = (uint8_t)(c - '1');

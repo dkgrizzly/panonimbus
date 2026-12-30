@@ -39,6 +39,7 @@ int main(void)
     /* 4. Apply configuration and release RM Nimbus PC-186 80186 CPU from reset! */
     nmb_apply_ctrl();
     NMB_CTRL &= ~NMB_CTRL_HOLD_RST;
+    spi_apply_nvram_to_hw();
     uart_puts("[BOOT] RM Nimbus PC-186 released from reset!\n");
 
     uint32_t last_nv_us = SYS_TIME_LO;

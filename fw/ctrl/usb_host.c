@@ -12,6 +12,7 @@
 #define PID_NAK   0xAu
 #define PID_DATA1 0xBu
 #define PID_SETUP 0xDu
+#define PID_STALL 0xEu
 
 static uint8_t  g_hub_addr  = 0u;
 static uint8_t  g_msc_addr  = 0u;
@@ -208,16 +209,34 @@ static int usb_bulk_out(const uint8_t *buf, uint32_t len)
     while (off < len) {
         uint16_t chunk = (uint16_t)((len - off > g_msc_mps) ? g_msc_mps : (len - off));
         ulpi_wr_tx(buf + off, chunk);
-        uint32_t st = ulpi_tx_pkt(g_msc_addr, g_msc_ep_out, PID_OUT, chunk, g_msc_dt_out, 1u, 0u, 0u);
-        uint8_t p = stat_pid(st);
-        if (p == PID_NYET) {
-            for (int r = 0; r < 8; ++r) {
-                st = ulpi_tx_pkt(g_msc_addr, g_msc_ep_out, PID_PING, 0u, 0u, 0u, 0u, 0u);
-                if (stat_pid(st) == PID_ACK) break;
+        uint8_t ok = 0u;
+        /* Retry NAK and use PING after NYET. */
+        for (int r = 0; r < 64; ++r) {
+            uint32_t st = ulpi_tx_pkt(g_msc_addr, g_msc_ep_out, PID_OUT, chunk, g_msc_dt_out, 1u, 0u, 0u);
+            uint8_t p = stat_pid(st);
+            if (p == PID_ACK) {
+                ok = 1u;
+                break;
             }
-        } else if (p != PID_ACK) {
-            return -1;
+            if (p == PID_NYET) {
+                for (int pr = 0; pr < 16; ++pr) {
+                    st = ulpi_tx_pkt(g_msc_addr, g_msc_ep_out, PID_PING, 0u, 0u, 0u, 0u, 0u);
+                    if (stat_pid(st) == PID_ACK) {
+                        ok = 1u;
+                        break;
+                    }
+                    if (stat_pid(st) != PID_NAK)
+                        return -1;
+                    delay_us(50u);
+                }
+                break;
+            }
+            if (p != PID_NAK)
+                return -1;
+            delay_us(50u);
         }
+        if (!ok)
+            return -1;
         g_msc_dt_out ^= 1u;
         off += chunk;
     }
